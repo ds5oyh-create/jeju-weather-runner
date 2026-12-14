@@ -44,7 +44,27 @@ jobs:
           cd source
           python -m py_compile app.py > "$RUNNER_TEMP/compile.log" 2>&1
           if ! PYTHONUNBUFFERED=1 python -u app.py --forecast-refresh > "$RUNNER_TEMP/forecast-private.log" 2>&1; then
-            echo "Forecast refresh failed. Private diagnostics were not published."
+            echo "Forecast refresh failed. Only a sanitized exception summary will be shown."
+            python - <<'PY'
+          import re
+          from pathlib import Path
+
+          log = Path(__import__("os").environ["RUNNER_TEMP"]) / "forecast-private.log"
+          lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+          candidates = [
+              line.strip() for line in lines
+              if re.search(r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\s*:", line)
+          ]
+          summary = candidates[-1] if candidates else next(
+              (line.strip() for line in reversed(lines) if line.strip()),
+              "No diagnostic line was produced."
+          )
+          summary = re.sub(r"https?://\S+", "[URL omitted]", summary)
+          summary = re.sub(r"(?i)(api[_-]?key|token|password|secret|authorization)\s*[=:]\s*\S+", r"\1=[redacted]", summary)
+          summary = re.sub(r"\b[A-Za-z0-9_-]{32,}\b", "[redacted]", summary)
+          summary = summary[:240]
+          print("Sanitized forecast failure:", summary)
+          PY
             exit 1
           fi
           test -s jeju_weather_data/public_forecasts_latest_v1.json
