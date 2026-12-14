@@ -101,9 +101,12 @@ jobs:
           set -euo pipefail
           git config user.name "JejuWeatherPublisher"
           git config user.email "actions@users.noreply.github.com"
-          git switch --orphan forecast-data
-          git rm -rf . >/dev/null 2>&1 || true
-          git clean -fdx
+
+          # Keep the existing forecast-data history instead of creating a new orphan
+          # commit on every run. This prevents non-fast-forward push rejections.
+          git fetch origin forecast-data
+          git switch --force-create forecast-data FETCH_HEAD
+
           mkdir -p jeju_weather_data
           cp "$RUNNER_TEMP/public_forecasts_latest_v1.json" jeju_weather_data/public_forecasts_latest_v1.json
           git add jeju_weather_data/public_forecasts_latest_v1.json
