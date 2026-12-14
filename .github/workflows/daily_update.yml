@@ -1,0 +1,78 @@
+name: Jeju Daily Private Model Update
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jeju-private-daily-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@v4
+        with:
+          repository: ds5oyh-create/jeju-weather
+          ref: main
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install runtime dependencies
+        run: pip install requests pandas numpy
+
+      - name: Run private validation and daily update
+        working-directory: source
+        env:
+          KMA_AUTH_KEY: ${{ secrets.KMA_AUTH_KEY }}
+          NASA_USER: ${{ secrets.NASA_USER }}
+          NASA_PASS: ${{ secrets.NASA_PASS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! python -m py_compile app.py > "$RUNNER_TEMP/compile.log" 2>&1; then
+            echo "Private code validation failed."
+            exit 1
+          fi
+          if ! python -u app.py --self-test > "$RUNNER_TEMP/self-test.log" 2>&1; then
+            echo "Private self-test failed."
+            exit 1
+          fi
+          if ! PYTHONUNBUFFERED=1 python -u scripts/kma_kim_ingest.py > "$RUNNER_TEMP/kim-ingest.log" 2>&1; then
+            echo "Private KIM ingestion failed."
+            exit 1
+          fi
+          if ! PYTHONUNBUFFERED=1 python -u app.py --auto-update > "$RUNNER_TEMP/daily-update.log" 2>&1; then
+            echo "Private daily update failed."
+            exit 1
+          fi
+          PYTHONUNBUFFERED=1 python -u scripts/kma_kim_verify.py > "$RUNNER_TEMP/kim-verify.log" 2>&1 || true
+
+      - name: Commit only generated data back to the private repository
+        working-directory: source
+        env:
+          SOURCE_WRITE_TOKEN: ${{ secrets.SOURCE_WRITE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "JejuWeatherBot"
+          git config user.email "actions@users.noreply.github.com"
+          git add jeju_weather_data/
+          if git diff --cached --quiet; then
+            echo "No private data changes to save."
+            exit 0
+          fi
+          git commit -m "Auto-update private daily ensemble data"
+          git remote set-url origin "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/ds5oyh-create/jeju-weather.git"
+          git push origin HEAD:main
