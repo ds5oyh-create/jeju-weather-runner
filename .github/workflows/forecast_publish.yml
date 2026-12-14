@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 */3 * * *"
+    - cron: "30 13 14 12 *" # 임시 테스트: 2026-12-14 22:30 KST
 
 permissions:
   contents: write
