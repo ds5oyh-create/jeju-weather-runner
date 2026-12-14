@@ -1,0 +1,109 @@
+name: Jeju Forecast Publisher
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jeju-public-forecast-publisher
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out public runner
+        uses: actions/checkout@v4
+
+      - name: Check out private source (read only)
+        uses: actions/checkout@v4
+        with:
+          repository: ds5oyh-create/jeju-weather
+          ref: main
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install runtime dependencies
+        run: pip install requests pandas numpy
+
+      - name: Run forecast refresh privately
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd source
+          python -m py_compile app.py > "$RUNNER_TEMP/compile.log" 2>&1
+          if ! PYTHONUNBUFFERED=1 python -u app.py --forecast-refresh > "$RUNNER_TEMP/forecast-private.log" 2>&1; then
+            echo "Forecast refresh failed. Private diagnostics were not published."
+            exit 1
+          fi
+          test -s jeju_weather_data/public_forecasts_latest_v1.json
+          cp jeju_weather_data/public_forecasts_latest_v1.json "$RUNNER_TEMP/source-cache.json"
+
+      - name: Create strict public allowlist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, tempfile
+          from pathlib import Path
+
+          src = Path(os.environ["RUNNER_TEMP"]) / "source-cache.json"
+          dst = Path(os.environ["RUNNER_TEMP"]) / "public_forecasts_latest_v1.json"
+          raw = json.loads(src.read_text(encoding="utf-8"))
+          allowed_columns = {
+              "Ensemble_Temp", "Ensemble_Prob", "Ensemble_Rain", "Ensemble_Wind",
+              "Snowfall_Prob", "Snow_Depth_cm", "Snowfall_mm_h"
+          }
+          public = {"schema_version": 1, "updated_at": raw.get("updated_at"), "stations": {}}
+          stations = raw.get("stations", {})
+          if not isinstance(stations, dict) or not stations:
+              raise SystemExit("No station forecast data to publish")
+          for name, entry in stations.items():
+              if not isinstance(name, str) or not isinstance(entry, dict):
+                  continue
+              times = entry.get("forecast_times")
+              columns = entry.get("columns")
+              if not isinstance(times, list) or not times or not isinstance(columns, dict):
+                  continue
+              safe_columns = {
+                  key: columns[key] for key in allowed_columns
+                  if isinstance(columns.get(key), list) and len(columns[key]) == len(times)
+              }
+              if not safe_columns:
+                  continue
+              public["stations"][name] = {
+                  "saved_at": entry.get("saved_at"),
+                  "forecast_times": times,
+                  "columns": safe_columns
+              }
+          if not public["stations"]:
+              raise SystemExit("No valid public forecast rows")
+          dst.write_text(json.dumps(public, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+          print("Public allowlist passed.")
+          PY
+
+      - name: Publish sanitized forecast JSON to public data branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "JejuWeatherPublisher"
+          git config user.email "actions@users.noreply.github.com"
+          git switch --orphan forecast-data
+          git rm -rf . >/dev/null 2>&1 || true
+          git clean -fdx
+          mkdir -p jeju_weather_data
+          cp "$RUNNER_TEMP/public_forecasts_latest_v1.json" jeju_weather_data/public_forecasts_latest_v1.json
+          git add jeju_weather_data/public_forecasts_latest_v1.json
+          git commit -m "[skip ci] Publish sanitized Jeju forecasts"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin HEAD:forecast-data
