@@ -37,6 +37,27 @@ jobs:
       - name: Install runtime dependencies
         run: pip install requests pandas numpy
 
+      - name: Restore last good public cache before refresh
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin forecast-data
+          mkdir -p source/jeju_weather_data
+          git show FETCH_HEAD:jeju_weather_data/public_forecasts_latest_v1.json > source/jeju_weather_data/public_forecasts_latest_v1.json
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          cache = Path("source/jeju_weather_data/public_forecasts_latest_v1.json")
+          data = json.loads(cache.read_text(encoding="utf-8"))
+          stations = data.get("stations")
+          if not isinstance(stations, dict) or not stations:
+              raise SystemExit("Previous public forecast cache is missing or invalid")
+          count = len(stations)
+          (Path(os.environ["RUNNER_TEMP"]) / "baseline-station-count.txt").write_text(str(count), encoding="utf-8")
+          print(f"Restored last good cache: {count} stations")
+          PY
+
       - name: Run forecast refresh privately
         shell: bash
         run: |
@@ -109,8 +130,14 @@ jobs:
               }
           if not public["stations"]:
               raise SystemExit("No valid public forecast rows")
+          baseline_path = Path(os.environ["RUNNER_TEMP"]) / "baseline-station-count.txt"
+          baseline_count = int(baseline_path.read_text(encoding="utf-8").strip())
+          if len(public["stations"]) < baseline_count:
+              raise SystemExit(
+                  f"Refusing to publish incomplete forecast: {len(public['stations'])}/{baseline_count} stations"
+              )
           dst.write_text(json.dumps(public, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-          print("Public allowlist passed.")
+          print(f"Public allowlist passed: {len(public['stations'])}/{baseline_count} stations")
           PY
 
       - name: Publish sanitized forecast JSON to public data branch
